@@ -1,28 +1,32 @@
-﻿using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlClient;
 using System.Data;
 
 namespace EventBookingManagementSystem.DBContext
 {
+    /// <summary>
+    /// Central place that owns the SQL Server connection string.
+    /// Prefer <see cref="OpenAsync"/> when the caller needs a transaction;
+    /// <see cref="CreateConnection"/> keeps the legacy repository code working.
+    /// </summary>
     public class DapperContext
     {
-        private readonly IConfiguration _configuration;
         private readonly string _connectionString;
-        internal object Users;
 
         public DapperContext(IConfiguration configuration)
         {
-            _configuration = configuration;
-            _connectionString = _configuration.GetConnectionString("DevConnection");
+            _connectionString = configuration.GetConnectionString("DevConnection")
+                ?? throw new InvalidOperationException("Connection string 'DevConnection' is not configured.");
         }
 
-        public IEnumerable<object> EventBookings { get; internal set; }
+        public string ConnectionString => _connectionString;
 
-        public IDbConnection CreateConnection()
-            => new SqlConnection(_connectionString);
+        public IDbConnection CreateConnection() => new SqlConnection(_connectionString);
 
-        internal async Task SaveChangesAsync()
+        public async Task<SqlConnection> OpenAsync(CancellationToken cancellationToken = default)
         {
-            throw new NotImplementedException();
+            var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            return connection;
         }
     }
 }

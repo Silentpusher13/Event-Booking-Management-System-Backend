@@ -1,98 +1,93 @@
-﻿using EventBookingManagementSystem.Repository;
-using EventBookingManagementSystem.ViewModel;
+using Dapper;
+using EventBookingManagementSystem.DBContext;
+using EventBookingManagementSystem.Infrastructure;
+using EventBookingManagementSystem.Infrastructure.Security;
+using EventBookingManagementSystem.Models;
+using EventBookingManagementSystem.Services;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EventBookingManagementSystem.Controllers
 {
-    [Route("api/[controller]")]
     [ApiController]
+    [Route("api/events")]
     public class EventsController : ControllerBase
     {
-        private readonly IEvents _events;
+        private readonly EventService _events;
+        private readonly DapperContext _context;
 
-        public EventsController(IEvents events)
+        public EventsController(EventService events, DapperContext context)
         {
             _events = events;
+            _context = context;
         }
 
-        [HttpPost("CreateEvent")]
-        public async Task<IActionResult> CreateEvent([FromForm] EventsVM model)
+        [HttpGet]
+        public async Task<IActionResult> GetEvents([FromQuery] string? search, [FromQuery] string? category,
+            [FromQuery] string? when)
         {
-            if (string.IsNullOrWhiteSpace(model.EventName))
-                return BadRequest("EventName is required");
+            var rows = await _events.GetEventsAsync(search: search);
+            if (!string.IsNullOrWhiteSpace(category))
+                rows = rows.Where(e => string.Equals(e.Category, category, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (string.Equals(when, "past", StringComparison.OrdinalIgnoreCase))
+                rows = rows.Where(e => e.EventDate < DateTime.Now).ToList();
+            else if (string.Equals(when, "upcoming", StringComparison.OrdinalIgnoreCase))
+                rows = rows.Where(e => e.EventDate >= DateTime.Now).ToList();
 
-            if (string.IsNullOrWhiteSpace(model.Location))
-                return BadRequest("Location is required");
-
-            if (model.TicketPrice <= 0)
-                return BadRequest("TicketPrice must be greater than 0");
-
-            if (model.Photo != null)
-            {
-                var uploadsFolder = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot/images/events");
-                Directory.CreateDirectory(uploadsFolder);
-
-                var fileName = Guid.NewGuid() + Path.GetExtension(model.Photo.FileName);
-                var filePath = Path.Combine(uploadsFolder, fileName);
-
-                using var stream = new FileStream(filePath, FileMode.Create);
-                await model.Photo.CopyToAsync(stream);
-
-                model.PhotoPath = "/images/events/" + fileName;
-            }
-
-            await _events.CreateEventAsync(model);
-            return Ok(new { msg = "Event created successfully" });
+            return Ok(rows.Select(EventService.MapSummary));
         }
+
+        [HttpGet("{id:int}")]
+        public async Task<IActionResult> GetEvent(int id)
+        {
+            var row = await _events.GetEventAsync(id);
+            if (row is null) return NotFound(new { error = "Event not found." });
+
+            var viewer = HttpContext.CurrentUser();
+            var isDraft = row.Status is "Draft" or "Unpublished";
+            if (isDraft && viewer is null) return NotFound(new { error = "Event not found." });
+            if (isDraft && !viewer!.IsAdmin && row.OrganizerId != viewer.Id)
+                return NotFound(new { error = "Event not found." });
+
+            var detail = await _events.GetEventDetailAsync(id);
+            return Ok(detail);
+        }
+
+        [HttpGet("{id:int}/seats")]
+        public async Task<IActionResult> GetSeats(int id)
+        {
+            var row = await _events.GetEventAsync(id);
+            if (row is null || row.Status is "Draft") return NotFound(new { error = "Event not found." });
+
+            using var connection = await _context.OpenAsync();
+            var seats = await connection.QueryAsync<SeatRow>(@"
+                SELECT SeatId, Section, RowLabel, RowIndex, SeatNumber, SeatIndex, PriceMultiplier, Status
+                FROM Seats WHERE EventId = @EventId
+                ORDER BY RowIndex, SeatIndex;", new { EventId = id });
+
+            return Ok(seats.Select(s => new
+            {
+                s.SeatId, s.Section, s.RowLabel, s.SeatNumber,
+                Price = Math.Round(row.TicketPrice * s.PriceMultiplier, 2),
+                // Hold/booked seats are shown as unavailable without exposing who owns them.
+                s.Status
+            }));
+        }
+
+        /* --------------- legacy route aliases used by the original UI --------------- */
 
         [HttpGet("GetAllEvents")]
-        public async Task<IActionResult> GetAllEvents()
+        public async Task<IActionResult> GetAllEventsLegacy()
         {
-            return Ok(await _events.GetAllEventsAsync());
+            var rows = await _events.GetEventsAsync();
+            return Ok(rows.Select(EventService.MapSummary));
         }
 
-        [HttpGet("GetEventById/{eventid}")]
-        public async Task<IActionResult> GetEventById(int eventid)
+        [HttpGet("GetEventById/{eventid:int}")]
+        public async Task<IActionResult> GetEventByIdLegacy(int eventid)
         {
-            var evt = await _events.GetEventByIdAsync(eventid);
-            if (evt == null)
-                return NotFound("Event not found");
-
-            return Ok(evt);
-        }
-
-        [HttpPut("UpdateEvent/{id}")]
-        public async Task<IActionResult> UpdateEvent(int id, [FromForm] EventsVM model)
-        {
-            if (!await _events.EventExistsAsync(id))
-                return NotFound("Event not found");
-
-            if (model.Photo != null)
-            {
-                var uploadsFolder = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot/images/events");
-                Directory.CreateDirectory(uploadsFolder);
-
-                var fileName = Guid.NewGuid() + Path.GetExtension(model.Photo.FileName);
-                var filePath = Path.Combine(uploadsFolder, fileName);
-
-                using var stream = new FileStream(filePath, FileMode.Create);
-                await model.Photo.CopyToAsync(stream);
-
-                model.PhotoPath = "/images/events/" + fileName;
-            }
-
-            await _events.UpdateEventAsync(id, model);
-            return Ok(new { msg = "Event updated successfully" });
-        }
-
-        [HttpDelete("DeleteEvent/{id}")]
-        public async Task<IActionResult> DeleteEvent(int id)
-        {
-            if (!await _events.EventExistsAsync(id))
-                return NotFound("Event not found");
-
-            await _events.DeleteEventAsync(id);
-            return Ok(new { msg = "Event deleted successfully" });
+            var detail = await _events.GetEventDetailAsync(eventid);
+            if (detail is null) return NotFound(new { error = "Event not found." });
+            return Ok(detail);
         }
     }
 }

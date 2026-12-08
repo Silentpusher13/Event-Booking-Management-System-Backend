@@ -1,51 +1,92 @@
+using System.Text.Json.Serialization;
 using EventBookingManagementSystem.DBContext;
+using EventBookingManagementSystem.Infrastructure;
+using EventBookingManagementSystem.Infrastructure.Security;
 using EventBookingManagementSystem.Interfaces;
 using EventBookingManagementSystem.Repositories;
 using EventBookingManagementSystem.Repository;
 using EventBookingManagementSystem.RepositoryImplementation;
-
+using EventBookingManagementSystem.Services;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Data.SqlClient;
 
 var builder = WebApplication.CreateBuilder(args);
+
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowAngular",
-        policy =>
-        {
-            policy
-                .WithOrigins("http://localhost:4200") // Angular URL
-                .AllowAnyHeader()
-                .AllowAnyMethod();
-        });
+    options.AddPolicy("AllowAngular", policy =>
+    {
+        policy.SetIsOriginAllowed(origin =>
+                  Uri.TryCreate(origin, UriKind.Absolute, out var uri) &&
+                  (uri.Host == "localhost" || uri.Host == "127.0.0.1"))
+              .AllowAnyHeader()
+              .AllowAnyMethod();
+    });
 });
 
+builder.Services.AddControllers(options =>
+{
+    options.Filters.Add<RoleAuthorizationFilter>();
+});
 
-// Add services to the container.
+builder.Services.Configure<JsonOptions>(options =>
+{
+    options.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+});
 
-builder.Services.AddControllers();
-// Learn more about configuring Swagger/OpenAPI at https://aka.ms/aspnetcore/swashbuckle
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
+
+/* ---------------------------- data access ---------------------------- */
 builder.Services.AddSingleton<DapperContext>();
-builder.Services.AddScoped<IUsers, UsersRep>();
-builder.Services.AddScoped<IEvents, EventsRep>();
-builder.Services.AddScoped<IEventDetail, EventDetailsRep>();
+
+/* ------------------------------ services ----------------------------- */
+builder.Services.AddScoped<SessionService>();
+builder.Services.AddScoped<AuthService>();
+builder.Services.AddScoped<DatabaseInitializer>();
+builder.Services.AddScoped<SeatMapService>();
+builder.Services.AddScoped<RefundPolicyService>();
+builder.Services.AddScoped<NotificationService>();
+builder.Services.AddScoped<TicketCodeService>();
+builder.Services.AddScoped<SeatAllocationService>();
+builder.Services.AddScoped<BookingService>();
+builder.Services.AddScoped<EventService>();
+builder.Services.AddScoped<WaitlistService>();
+builder.Services.AddScoped<CancellationService>();
+builder.Services.AddScoped<OrganizerEventService>();
+builder.Services.AddScoped<ManualBookingService>();
+builder.Services.AddScoped<CheckInService>();
+builder.Services.AddScoped<AnalyticsService>();
+builder.Services.AddScoped<SupportService>();
+builder.Services.AddScoped<AdminService>();
+builder.Services.AddScoped<MaintenanceService>();
+builder.Services.AddHostedService<MaintenanceWorker>();
+
+/* ------------------------- legacy repositories ------------------------ */
 builder.Services.AddScoped<IEventBooking, EventBookingRep>();
-builder.Services.AddScoped<IHome, HomeRep>();
 builder.Services.AddScoped<IAdministrator, AdministratorRep>();
 builder.Services.AddScoped<IPayment, PaymentRep>();
-// but controller uses another IAdministrator from a different namespace
-
-
-
-
-
-
-
-
 
 var app = builder.Build();
 
-// Configure the HTTP request pipeline.
+/* --------------------------- database boot --------------------------- */
+using (var scope = app.Services.CreateScope())
+{
+    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    try
+    {
+        var initializer = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
+        await initializer.InitializeAsync();
+    }
+    catch (Exception ex)
+    {
+        logger.LogCritical(ex, "Database initialisation failed. Check the DevConnection connection string and that SQL Server is reachable.");
+        throw;
+    }
+}
+
+app.UseMiddleware<ErrorHandlingMiddleware>();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -53,13 +94,24 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseCors("AllowAngular");
-
-app.UseHttpsRedirection();
-
 app.UseStaticFiles();
-
+app.UseMiddleware<AuthMiddleware>();
 app.UseAuthorization();
 
 app.MapControllers();
+app.MapGet("/api/health", async (DapperContext db) =>
+{
+    try
+    {
+        using var connection = db.CreateConnection();
+        if (connection is SqlConnection sql) await sql.OpenAsync();
+        var time = await Dapper.SqlMapper.ExecuteScalarAsync<DateTime>(connection, "SELECT GETDATE();");
+        return Results.Ok(new { status = "ok", database = "connected", serverTime = time });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { status = "degraded", database = "unavailable", error = ex.Message }, statusCode: 503);
+    }
+});
 
 app.Run();

@@ -1,0 +1,11 @@
+# Build output
+bin/
+obj/
+*.user
+
+# IDE
+.vs/
+.idea/
+
+# Local logs
+*.log
