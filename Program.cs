@@ -80,7 +80,7 @@ using (var scope = app.Services.CreateScope())
     }
     catch (Exception ex)
     {
-        logger.LogCritical(ex, "Database initialisation failed. Check the DevConnection connection string and that SQL Server is reachable.");
+        logger.LogCritical(ex, "Database initialisation failed. Check the EventManagement connection string and that SQL Server is reachable.");
         throw;
     }
 }

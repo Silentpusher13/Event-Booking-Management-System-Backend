@@ -39,8 +39,10 @@ and a named volume so data survives container restarts. The compose file pins **
 because the `2022-latest` image failed to start on this host (`sqlservr.sfp` invalid); change the
 image if your environment runs 2022 fine.
 
-Already have SQL Server? Update the `DevConnection` connection string in `appsettings.json`
-(or set the `ConnectionStrings__DevConnection` environment variable).
+The Development profile uses Windows Authentication with the local SQL Server instance (`Server=.`).
+To use Docker or another SQL Server, update `EventManagement` in the active settings file
+(`appsettings.Development.json` for Development, otherwise `appsettings.json`) or set the
+`ConnectionStrings__EventManagement` environment variable.
 
 ### 2.2 API
 

@@ -14,8 +14,8 @@ namespace EventBookingManagementSystem.DBContext
 
         public DapperContext(IConfiguration configuration)
         {
-            _connectionString = configuration.GetConnectionString("DevConnection")
-                ?? throw new InvalidOperationException("Connection string 'DevConnection' is not configured.");
+            _connectionString = configuration.GetConnectionString("EventManagement")
+                ?? throw new InvalidOperationException("Connection string 'EventManagement' is not configured.");
         }
 
         public string ConnectionString => _connectionString;
