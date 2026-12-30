@@ -9,3 +9,14 @@ obj/
 
 # Local logs
 *.log
+
+# rgctl code-intelligence index + agent skill bundles
+# Regenerate on any machine with:  rgctl install --skill --tools cursor,claude,codex,antigravity,agents && rgctl discover .
+.rgctl/
+.agent/
+.agents/
+.claude/
+.cursor/
+
+# Playwright / browser automation artifacts
+.playwright-mcp/

@@ -4,6 +4,7 @@ using EventBookingManagementSystem.DBContext;
 using EventBookingManagementSystem.Infrastructure;
 using EventBookingManagementSystem.Infrastructure.Security;
 using EventBookingManagementSystem.Models;
+using EventBookingManagementSystem.Services.Payments;
 
 namespace EventBookingManagementSystem.Services
 {
@@ -22,14 +23,17 @@ namespace EventBookingManagementSystem.Services
         private readonly RefundPolicyService _policies;
         private readonly NotificationService _notifications;
         private readonly WaitlistService _waitlist;
+        private readonly Payments.PaymentGatewayResolver _gateways;
 
         public CancellationService(DapperContext context, RefundPolicyService policies,
-            NotificationService notifications, WaitlistService waitlist)
+            NotificationService notifications, WaitlistService waitlist,
+            Payments.PaymentGatewayResolver gateways)
         {
             _context = context;
             _policies = policies;
             _notifications = notifications;
             _waitlist = waitlist;
+            _gateways = gateways;
         }
 
         /* ----------------------------- preview ------------------------------ */
@@ -437,7 +441,9 @@ namespace EventBookingManagementSystem.Services
                 SELECT r.RefundId, r.BookingId, b.BookingCode, r.EventId, e.EventName, u.FullName AS CustomerName,
                        u.Email AS CustomerEmail, r.UserId, r.AmountPaid, r.RefundPercent, r.RefundAmount,
                        r.CancellationFee, r.Status, r.Reason, r.RequestedAt, r.ReviewedAt, r.ProcessedAt,
-                       r.TransactionRef, e.OrganizerId
+                       r.TransactionRef, e.OrganizerId, r.RefundMethod, r.RefundAccount, r.GatewayName,
+                       r.GatewayRef, r.GatewayStatus, r.GatewayMessage,
+                       b.PaymentMethod AS OriginalPaymentMethod, b.PaymentNumber AS OriginalPaymentNumber
                 FROM Refunds r
                 INNER JOIN EventBooking b ON b.Id = r.BookingId
                 INNER JOIN Events e ON e.EventId = r.EventId
@@ -451,56 +457,131 @@ namespace EventBookingManagementSystem.Services
             {
                 OrganizerId = organizerId, EventId = eventId, Status = status
             });
-            return rows.Select(r => new RefundDto(r.RefundId, r.BookingId, r.BookingCode ?? "", r.EventId,
-                r.EventName ?? "", r.CustomerName ?? "", r.CustomerEmail ?? "", r.AmountPaid, r.RefundPercent,
-                r.RefundAmount, r.CancellationFee, r.Status, r.Reason, r.RequestedAt, r.ReviewedAt,
-                r.ProcessedAt, r.TransactionRef)).ToList();
+            return rows.Select(MapRefund).ToList();
         }
 
-        public async Task<RefundDto> ProcessRefundAsync(int refundId, CurrentUser reviewer)
+        /// <summary>Single place that turns a RefundRow into the API shape, including the payout channel.</summary>
+        public static RefundDto MapRefund(RefundRow r) => new(
+            r.RefundId, r.BookingId, r.BookingCode ?? "", r.EventId, r.EventName ?? "", r.CustomerName ?? "",
+            r.CustomerEmail ?? "", r.AmountPaid, r.RefundPercent, r.RefundAmount, r.CancellationFee,
+            r.Status, r.Reason, r.RequestedAt, r.ReviewedAt, r.ProcessedAt, r.TransactionRef,
+            r.RefundMethod, r.RefundAccount, r.GatewayName, r.GatewayRef,
+            r.OriginalPaymentMethod, r.OriginalPaymentNumber);
+
+        /// <summary>
+        /// Payout endpoint. Resolves the refund channel (explicit choice, or the original
+        /// payment method when "original" is requested), sends the money through the
+        /// configured gateway and records the gateway reference on the refund.
+        /// </summary>
+        public async Task<RefundDto> ProcessRefundAsync(int refundId, CurrentUser reviewer,
+            RefundProcessRequest? request = null)
         {
             using var connection = await _context.OpenAsync();
+
+            // 1. Load and validate the refund.
+            var refund = await connection.QueryFirstOrDefaultAsync<RefundRow>(@"
+                SELECT r.*, e.OrganizerId, b.BookingCode, e.EventName, u.FullName AS CustomerName,
+                       u.Email AS CustomerEmail, u.Phone AS CustomerPhone,
+                       b.PaymentMethod AS OriginalPaymentMethod, b.PaymentNumber AS OriginalPaymentNumber
+                FROM Refunds r
+                INNER JOIN Events e ON e.EventId = r.EventId
+                INNER JOIN EventBooking b ON b.Id = r.BookingId
+                INNER JOIN userinfo u ON u.Id = r.UserId
+                WHERE r.RefundId = @Id", new { Id = refundId })
+                ?? throw new ApiException("Refund not found.", 404, "REFUND_NOT_FOUND");
+
+            EnsureReviewer(reviewer, refund.OrganizerId);
+
+            if (refund.Status == "Processed")
+                throw new ApiException("This refund is already processed.", 409, "REFUND_PROCESSED");
+            // "Failed" is retryable: a gateway hiccup must not strand the customer's money.
+            if (refund.Status is not ("Approved" or "Processing" or "Failed"))
+                throw new ApiException("Only approved refunds can be processed.", 409, "REFUND_NOT_APPROVED");
+
+            // 2. Resolve which channel the money goes back through.
+            var (channel, account) = ResolveRefundChannel(refund, request);
+
+            // 3. Ask the gateway to move the money. This happens OUTSIDE the DB transaction:
+            //    a slow/failing wallet provider must not hold a SQL lock.
+            var gateway = _gateways.Active;
+            var gatewayResult = await gateway.RefundAsync(new RefundGatewayRequest(
+                refund.BookingId, channel, account, refund.RefundAmount,
+                refund.Reason ?? "Customer refund",
+                null, null));
+
+            // 4. Persist the outcome.
             using var transaction = connection.BeginTransaction(IsolationLevel.Serializable);
-            RefundRow refund;
+            Guid? sessionToken = null;
             try
             {
-                refund = await connection.QueryFirstOrDefaultAsync<RefundRow>(@"
-                    SELECT r.*, e.OrganizerId, b.BookingCode, e.EventName, u.FullName AS CustomerName, u.Email AS CustomerEmail
-                    FROM Refunds r WITH (UPDLOCK, HOLDLOCK)
-                    INNER JOIN Events e ON e.EventId = r.EventId
-                    INNER JOIN EventBooking b ON b.Id = r.BookingId
-                    INNER JOIN userinfo u ON u.Id = r.UserId
-                    WHERE r.RefundId = @Id", new { Id = refundId }, transaction)
-                    ?? throw new ApiException("Refund not found.", 404, "REFUND_NOT_FOUND");
-
-                EnsureReviewer(reviewer, refund.OrganizerId);
-
-                if (refund.Status == "Processed")
-                    throw new ApiException("This refund is already processed.", 409, "REFUND_PROCESSED");
-                if (refund.Status is not ("Approved" or "Processing"))
-                    throw new ApiException("Only approved refunds can be processed.", 409, "REFUND_NOT_APPROVED");
-
-                var reference = "RFD-" + Guid.NewGuid().ToString("N")[..10].ToUpperInvariant();
-                refund.TransactionRef = reference;
+                var reference = gatewayResult.GatewayRef
+                                ?? "RFD-" + Guid.NewGuid().ToString("N")[..10].ToUpperInvariant();
 
                 await connection.ExecuteAsync(@"
-                    UPDATE Refunds SET Status = 'Processed', ProcessedAt = GETDATE(), TransactionRef = @Reference
-                    WHERE RefundId = @Id;", new { Reference = reference, Id = refundId }, transaction);
+                    UPDATE Refunds SET
+                        Status = @Status, ProcessedAt = CASE WHEN @Status = 'Processed' THEN GETDATE() ELSE ProcessedAt END,
+                        TransactionRef = @Reference, RefundMethod = @Channel, RefundAccount = @Account,
+                        GatewayName = @Gateway, GatewayRef = @GatewayRef, GatewayStatus = @GatewayStatus,
+                        GatewayMessage = @GatewayMessage, Notes = @GatewayMessage
+                    WHERE RefundId = @Id;",
+                    new
+                    {
+                        Status = gatewayResult.Success ? "Processed" : "Failed",
+                        Reference = reference,
+                        Channel = channel,
+                        Account = account,
+                        Gateway = gatewayResult.GatewayName ?? gateway.Name,
+                        GatewayRef = gatewayResult.GatewayRef,
+                        GatewayStatus = gatewayResult.Status,
+                        GatewayMessage = gatewayResult.Message,
+                        Id = refundId
+                    }, transaction);
 
                 await connection.ExecuteAsync(@"
-                    UPDATE EventBooking SET Status = 'Refunded', PaymentStatus = 'Refunded'
-                    WHERE Id = @BookingId AND Status = 'Cancelled';",
-                    new { BookingId = refund.BookingId }, transaction);
+                    INSERT INTO PaymentGatewayTransactions
+                        (BookingId, UserId, Direction, GatewayName, GatewayRefundId, Amount, Channel, Account,
+                         Status, Message, RawResponse, CreatedAt)
+                    VALUES (@BookingId, @UserId, 'Refund', @GatewayName, @GatewayRefundId, @Amount, @Channel,
+                            @Account, @Status, @Message, @Raw, GETDATE());",
+                    new
+                    {
+                        refund.BookingId, refund.UserId,
+                        GatewayName = gatewayResult.GatewayName ?? gateway.Name,
+                        GatewayRefundId = gatewayResult.GatewayRef,
+                        Amount = refund.RefundAmount,
+                        Channel = channel,
+                        Account = account,
+                        Status = gatewayResult.Status,
+                        Message = gatewayResult.Message,
+                        Raw = gatewayResult.Raw
+                    }, transaction);
 
-                await connection.ExecuteAsync(@"
-                    INSERT INTO PaymentHistory
-                        (UserId, BookingId, PaymentAmount, PaymentDate, PaymentMethod, PaymentNumber, TransactionRef, PaymentType, Status)
-                    VALUES (@UserId, @BookingId, @Amount, GETDATE(), 'refund', NULL, @Reference, 'Refund', 'Completed');",
-                    new { refund.UserId, BookingId = refund.BookingId, Amount = refund.RefundAmount, Reference = reference },
-                    transaction);
+                if (gatewayResult.Success)
+                {
+                    await connection.ExecuteAsync(@"
+                        UPDATE EventBooking SET Status = 'Refunded', PaymentStatus = 'Refunded'
+                        WHERE Id = @BookingId AND Status = 'Cancelled';",
+                        new { refund.BookingId }, transaction);
 
-                await BookingService.AuditAsync(connection, transaction, reviewer.Id, "REFUND_PROCESSED",
-                    "Refund", refundId.ToString(), $"{refund.RefundAmount:N2} BDT via {reference}.");
+                    await connection.ExecuteAsync(@"
+                        INSERT INTO PaymentHistory
+                            (UserId, BookingId, PaymentAmount, PaymentDate, PaymentMethod, PaymentNumber,
+                             TransactionRef, PaymentType, Status, GatewayName, GatewayPaymentId)
+                        VALUES (@UserId, @BookingId, @Amount, GETDATE(), @Channel, @Account,
+                                @Reference, 'Refund', 'Completed', @GatewayName, @GatewayRef);",
+                        new
+                        {
+                            refund.UserId, BookingId = refund.BookingId, Amount = refund.RefundAmount,
+                            Channel = channel, Account = account, Reference = reference,
+                            GatewayName = gatewayResult.GatewayName ?? gateway.Name,
+                            GatewayRef = gatewayResult.GatewayRef
+                        }, transaction);
+                }
+
+                await BookingService.AuditAsync(connection, transaction, reviewer.Id,
+                    gatewayResult.Success ? "REFUND_PROCESSED" : "REFUND_FAILED",
+                    "Refund", refundId.ToString(),
+                    $"{refund.RefundAmount:N2} BDT via {channel} ({account}) through {gatewayResult.GatewayName}. {gatewayResult.Message}");
 
                 transaction.Commit();
             }
@@ -510,16 +591,81 @@ namespace EventBookingManagementSystem.Services
                 throw;
             }
 
+            if (!gatewayResult.Success)
+            {
+                throw new ApiException(
+                    $"The {channel} refund could not be completed: {gatewayResult.Message} " +
+                    "The refund is still queued — fix the details and try again.",
+                    502, "REFUND_GATEWAY_FAILED");
+            }
+
             await _notifications.SendAsync(refund.UserId, refund.EventId, refund.BookingId,
                 new[] { "Email", "SMS", "InApp" }, "Refund processed",
-                $"Your refund of {refund.RefundAmount:N2} BDT for booking {refund.BookingCode} ({refund.EventName}) has been processed. Transaction reference: {refund.TransactionRef ?? ""}.");
+                $"Your refund of {refund.RefundAmount:N2} BDT for booking {refund.BookingCode} ({refund.EventName}) " +
+                $"has been sent back to your {ChannelLabel(channel)} {account}. " +
+                $"Gateway reference: {gatewayResult.GatewayRef}. Transaction reference: {refund.TransactionRef ?? ""}.");
 
-            refund.Status = "Processed";
-            refund.ProcessedAt = DateTime.Now;
-            return new RefundDto(refund.RefundId, refund.BookingId, refund.BookingCode ?? "", refund.EventId,
-                refund.EventName ?? "", refund.CustomerName ?? "", refund.CustomerEmail ?? "", refund.AmountPaid,
-                refund.RefundPercent, refund.RefundAmount, refund.CancellationFee, "Processed", refund.Reason,
-                refund.RequestedAt, refund.ReviewedAt, refund.ProcessedAt, refund.TransactionRef);
+            return await LoadRefundDtoAsync(refundId);
+        }
+
+        /// <summary>
+        /// "original" (default) sends the money back to the wallet/card the customer paid with.
+        /// An explicit channel lets the organizer override it (e.g. cash at the counter).
+        /// </summary>
+        private static (string Channel, string? Account) ResolveRefundChannel(RefundRow refund, RefundProcessRequest? request)
+        {
+            var requested = request?.RefundMethod?.Trim().ToLowerInvariant();
+
+            if (string.IsNullOrWhiteSpace(requested) || requested == "original")
+            {
+                var original = (refund.OriginalPaymentMethod ?? refund.RefundMethod ?? "bkash").Trim().ToLowerInvariant();
+                var originalAccount = refund.OriginalPaymentNumber;
+
+                if (original is "bkash" or "nagad" or "rocket" && string.IsNullOrWhiteSpace(originalAccount))
+                    originalAccount = refund.RefundAccount;
+
+                return (original, originalAccount);
+            }
+
+            var allowed = new[] { "bkash", "nagad", "rocket", "card", "bank", "cash" };
+            if (!allowed.Contains(requested))
+                throw new ApiException(
+                    $"Unsupported refund method '{requested}'. Use one of: {string.Join(", ", allowed)}.",
+                    400, "INVALID_REFUND_METHOD");
+
+            var account = request?.RefundAccount?.Trim();
+            if (string.IsNullOrWhiteSpace(account)) account = refund.RefundAccount;
+
+            if (requested != "cash" && string.IsNullOrWhiteSpace(account))
+                throw new ApiException($"A {ChannelLabel(requested)} refund needs a destination account.",
+                    400, "REFUND_ACCOUNT_REQUIRED");
+
+            return (requested, account);
+        }
+
+        private static string ChannelLabel(string channel) => channel switch
+        {
+            "bkash" => "bKash wallet",
+            "nagad" => "Nagad wallet",
+            "rocket" => "Rocket wallet",
+            "card" => "card",
+            "bank" => "bank account",
+            "cash" => "cash",
+            _ => channel
+        };
+
+        private async Task<RefundDto> LoadRefundDtoAsync(int refundId)
+        {
+            using var connection = await _context.OpenAsync();
+            var row = await connection.QueryFirstAsync<RefundRow>(@"
+                SELECT r.*, b.BookingCode, e.EventName, u.FullName AS CustomerName, u.Email AS CustomerEmail,
+                       b.PaymentMethod AS OriginalPaymentMethod, b.PaymentNumber AS OriginalPaymentNumber
+                FROM Refunds r
+                INNER JOIN EventBooking b ON b.Id = r.BookingId
+                INNER JOIN Events e ON e.EventId = r.EventId
+                INNER JOIN userinfo u ON u.Id = r.UserId
+                WHERE r.RefundId = @Id", new { Id = refundId });
+            return MapRefund(row);
         }
 
         /* --------------------- organizer-driven refunds --------------------- */

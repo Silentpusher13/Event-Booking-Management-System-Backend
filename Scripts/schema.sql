@@ -431,3 +431,81 @@ BEGIN
         SettingValue NVARCHAR(400) NOT NULL
     );
 END
+
+/* ============================================================================
+   Refund channel / gateway tracking (added for the refund-method requirement)
+   ============================================================================ */
+
+IF COL_LENGTH('Refunds', 'RefundMethod') IS NULL
+    ALTER TABLE Refunds ADD RefundMethod NVARCHAR(30) NULL;
+IF COL_LENGTH('Refunds', 'RefundAccount') IS NULL
+    ALTER TABLE Refunds ADD RefundAccount NVARCHAR(60) NULL;
+IF COL_LENGTH('Refunds', 'GatewayName') IS NULL
+    ALTER TABLE Refunds ADD GatewayName NVARCHAR(40) NULL;
+IF COL_LENGTH('Refunds', 'GatewayRef') IS NULL
+    ALTER TABLE Refunds ADD GatewayRef NVARCHAR(80) NULL;
+IF COL_LENGTH('Refunds', 'GatewayStatus') IS NULL
+    ALTER TABLE Refunds ADD GatewayStatus NVARCHAR(30) NULL;
+IF COL_LENGTH('Refunds', 'GatewayMessage') IS NULL
+    ALTER TABLE Refunds ADD GatewayMessage NVARCHAR(400) NULL;
+
+IF COL_LENGTH('PaymentHistory', 'GatewayName') IS NULL
+    ALTER TABLE PaymentHistory ADD GatewayName NVARCHAR(40) NULL;
+IF COL_LENGTH('PaymentHistory', 'GatewayPaymentId') IS NULL
+    ALTER TABLE PaymentHistory ADD GatewayPaymentId NVARCHAR(80) NULL;
+
+IF COL_LENGTH('RefundPolicies', 'RefundMethod') IS NULL
+    ALTER TABLE RefundPolicies ADD RefundMethod NVARCHAR(20) NULL;
+
+/* Per-payment gateway metadata so a refund can be sent back through the
+   exact channel (and gateway payment id) the customer originally used. */
+IF OBJECT_ID('PaymentGatewayTransactions', 'U') IS NULL
+BEGIN
+    CREATE TABLE PaymentGatewayTransactions
+    (
+        Id           BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_PaymentGatewayTransactions PRIMARY KEY,
+        BookingId    INT           NOT NULL,
+        UserId       INT           NOT NULL,
+        Direction    NVARCHAR(10)  NOT NULL, -- Payment | Refund
+        GatewayName  NVARCHAR(40)  NOT NULL,
+        GatewayPaymentId NVARCHAR(80) NULL,   -- bKash paymentID
+        GatewayTrxId NVARCHAR(80)  NULL,      -- bKash trxID
+        GatewayRefundId  NVARCHAR(80) NULL,   -- bKash refundTrxID
+        Amount       DECIMAL(18,2) NOT NULL,
+        Channel      NVARCHAR(30)  NULL,      -- bkash / nagad / card / cash
+        Account      NVARCHAR(60)  NULL,      -- wallet number / masked card
+        Status       NVARCHAR(20)  NOT NULL,
+        Message      NVARCHAR(400) NULL,
+        RawResponse  NVARCHAR(MAX) NULL,
+        CreatedAt    DATETIME2(0)  NOT NULL CONSTRAINT DF_PGT_created DEFAULT GETDATE()
+    );
+    CREATE INDEX IX_PGT_Booking ON PaymentGatewayTransactions (BookingId, Direction);
+END
+
+/* ============================================================================
+   Booking immutability guard
+   ----------------------------------------------------------------------------
+   Requirement: an organizer must never remove a booking.
+   The API already has no delete-booking endpoint, but a database guard makes the
+   rule impossible to break by accident (a stray script, a future refactor, an
+   admin tool). Bookings are cancelled, refunded and archived - never deleted -
+   so the money trail and attendance history always survive.
+   ============================================================================ */
+
+CREATE OR ALTER TRIGGER TR_EventBooking_BlockDelete
+ON EventBooking
+INSTEAD OF DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @blocked INT = (SELECT COUNT(*) FROM deleted);
+
+    IF @blocked > 0
+    BEGIN
+        RAISERROR (
+            'Bookings cannot be deleted. Cancel and refund the booking instead so the audit trail survives. (%d row(s) blocked)',
+            16, 1, @blocked);
+        RETURN;
+    END
+END

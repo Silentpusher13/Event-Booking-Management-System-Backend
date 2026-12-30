@@ -3,10 +3,10 @@ using EventBookingManagementSystem.DBContext;
 using EventBookingManagementSystem.Infrastructure;
 using EventBookingManagementSystem.Infrastructure.Security;
 using EventBookingManagementSystem.Interfaces;
-using EventBookingManagementSystem.Repositories;
 using EventBookingManagementSystem.Repository;
 using EventBookingManagementSystem.RepositoryImplementation;
 using EventBookingManagementSystem.Services;
+using EventBookingManagementSystem.Services.Payments;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Data.SqlClient;
 
@@ -60,11 +60,18 @@ builder.Services.AddScoped<AnalyticsService>();
 builder.Services.AddScoped<SupportService>();
 builder.Services.AddScoped<AdminService>();
 builder.Services.AddScoped<MaintenanceService>();
+
+/* ------------------------- payments & refunds ------------------------ */
+builder.Services.AddHttpClient<BkashSandboxGateway>();
+builder.Services.AddScoped<MockPaymentGateway>();
+builder.Services.AddScoped<BkashSandboxGateway>();
+builder.Services.AddScoped<PaymentGatewayResolver>();
 builder.Services.AddHostedService<MaintenanceWorker>();
 
-/* ------------------------- legacy repositories ------------------------ */
-builder.Services.AddScoped<IEventBooking, EventBookingRep>();
-builder.Services.AddScoped<IAdministrator, AdministratorRep>();
+/* ------------------- legacy read-only payment history ---------------- */
+// Booking/administrator repositories were removed on purpose: they contained raw
+// "DELETE FROM EventBooking" helpers. Bookings are never deleted anywhere in the
+// system — they are cancelled, refunded and archived so the audit trail survives.
 builder.Services.AddScoped<IPayment, PaymentRep>();
 
 var app = builder.Build();

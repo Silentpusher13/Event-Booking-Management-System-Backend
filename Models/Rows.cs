@@ -284,6 +284,14 @@ namespace EventBookingManagementSystem.Models
         public DateTime? ProcessedAt { get; set; }
         public string? TransactionRef { get; set; }
         public int? OrganizerId { get; set; }
+        public string? RefundMethod { get; set; }
+        public string? RefundAccount { get; set; }
+        public string? GatewayName { get; set; }
+        public string? GatewayRef { get; set; }
+        public string? GatewayStatus { get; set; }
+        public string? GatewayMessage { get; set; }
+        public string? OriginalPaymentMethod { get; set; }
+        public string? OriginalPaymentNumber { get; set; }
     }
 }
 

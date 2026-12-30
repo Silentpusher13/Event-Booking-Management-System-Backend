@@ -2,6 +2,7 @@ using EventBookingManagementSystem.Infrastructure;
 using EventBookingManagementSystem.Infrastructure.Security;
 using EventBookingManagementSystem.Models;
 using EventBookingManagementSystem.Services;
+using EventBookingManagementSystem.Services.Payments;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EventBookingManagementSystem.Controllers.Organizer
@@ -77,10 +78,23 @@ namespace EventBookingManagementSystem.Controllers.Organizer
         }
 
         [HttpPost("refunds/{id:int}/process")]
-        public async Task<IActionResult> Process(int id)
+        public async Task<IActionResult> Process(int id, [FromBody] RefundProcessRequest? request = null)
         {
-            return Ok(await _cancellations.ProcessRefundAsync(id, HttpContext.RequireUser()));
+            return Ok(await _cancellations.ProcessRefundAsync(id, HttpContext.RequireUser(), request));
         }
+
+        /// <summary>The payout channels an organizer can choose for a refund.</summary>
+        [HttpGet("refund-methods")]
+        public IActionResult RefundMethods() => Ok(new[]
+        {
+            new RefundMethodOption("original", "Original payment method", false),
+            new RefundMethodOption("bkash", "bKash wallet", true),
+            new RefundMethodOption("nagad", "Nagad wallet", true),
+            new RefundMethodOption("rocket", "Rocket wallet", true),
+            new RefundMethodOption("card", "Card (last 4 digits)", true),
+            new RefundMethodOption("bank", "Bank account", true),
+            new RefundMethodOption("cash", "Cash at counter", false)
+        });
     }
 
     [ApiController]
@@ -169,6 +183,34 @@ namespace EventBookingManagementSystem.Controllers.Organizer
         {
             var csv = await _analytics.ExportAttendanceCsvAsync(id, HttpContext.RequireUser());
             return File(System.Text.Encoding.UTF8.GetBytes(csv), "text/csv", $"attendance-event-{id}.csv");
+        }
+    }
+
+    [ApiController]
+    [Route("api/organizer")]
+    [RequireAuth("Organizer", "Admin")]
+    public class OrganizerPaymentsController : ControllerBase
+    {
+        private readonly PaymentGatewayResolver _gateways;
+
+        public OrganizerPaymentsController(PaymentGatewayResolver gateways) => _gateways = gateways;
+
+        /// <summary>Shows environment for the payment/refund gateway so the demo is verifiable.</summary>
+        [HttpGet("payments/gateway-status")]
+        public async Task<IActionResult> Status()
+        {
+            var active = _gateways.ConfiguredName;
+            var all = await _gateways.GetAllStatusAsync();
+            return Ok(new
+            {
+                configured = active,
+                gateway = _gateways.Active.Name,
+                live = _gateways.Active.IsLive,
+                gateways = all.Select(g => new GatewayStatusDto(
+                    g.ActiveGateway, g.Mode,
+                    string.Equals(g.ActiveGateway, _gateways.Active.Name, StringComparison.OrdinalIgnoreCase),
+                    g.LiveConfigured, g.Reachable, g.Message))
+            });
         }
     }
 

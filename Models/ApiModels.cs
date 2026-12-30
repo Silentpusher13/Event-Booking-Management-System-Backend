@@ -140,7 +140,15 @@ namespace EventBookingManagementSystem.Models
         int RefundId, int BookingId, string BookingCode, int EventId, string EventName, string CustomerName,
         string CustomerEmail, decimal AmountPaid, int RefundPercent, decimal RefundAmount,
         decimal CancellationFee, string Status, string? Reason, DateTime RequestedAt,
-        DateTime? ReviewedAt, DateTime? ProcessedAt, string? TransactionRef);
+        DateTime? ReviewedAt, DateTime? ProcessedAt, string? TransactionRef,
+        string? RefundMethod = null, string? RefundAccount = null, string? GatewayName = null,
+        string? GatewayRef = null, string? OriginalPaymentMethod = null, string? OriginalPaymentNumber = null);
+
+    public record RefundProcessRequest(string? RefundMethod, string? RefundAccount);
+
+    public record RefundMethodOption(string Value, string Label, bool NeedsAccount);
+
+    public record GatewayStatusDto(string Name, string Mode, bool Active, bool Live, bool Reachable, string? Message);
 }
 
 namespace EventBookingManagementSystem.Models

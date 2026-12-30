@@ -148,7 +148,22 @@ the refund is stored as the cancellation fee.
 ### 3.6 How should refunds be calculated and approved?
 
 Refund = `amountPaid × refundPercent`. It moves through
-`Pending → Approved / Rejected → Processing → Processed`, with an audit row at each step.
+`Pending → Approved / Rejected → Processing → Processed` (with `Failed` as a retryable state for
+gateway errors), and an audit row is written at each step.
+
+**The payout channel is explicit, not implied.** Choosing *Original payment method* sends the money
+back through the exact wallet/card the customer paid with:
+
+| Paid with | Refund channel | Destination |
+| --- | --- | --- |
+| bKash / Nagad / Rocket | same wallet | the number used to pay |
+| Card | card | card last 4 digits |
+| Cash | cash at counter | no destination needed |
+
+An organizer can override the channel (e.g. refund a bKash payment as cash at the counter), and
+the API refuses a wallet refund without a destination account. Every refund stores `RefundMethod`,
+`RefundAccount`, `GatewayName`, `GatewayRef` and `GatewayStatus`, and the customer notification
+names the wallet and gateway reference.
 Organizers review requests for their own events; administrators can review any request. A refund
 must be approved before payout can be processed. Customers see the amount, percentage, fee,
 status and transaction reference. Payments/refunds are **simulated** in this demo, so
@@ -210,6 +225,15 @@ ownership checks (an organizer can only touch their own events).
 * **Event-day management** — HMAC-signed QR ticket validation, duplicate-scan prevention, correct
   gate/time logging, attendee list and attendance CSV.
 
+  Three ways to scan, all feeding the same verified endpoint:
+  1. **Camera** — `getUserMedia` + `jsQR` decode in the browser, works on any phone/tablet at the
+     gate. The decoder is a lazily loaded chunk (~324 kB) so the main bundle is unaffected.
+  2. **USB/Bluetooth scanner** — keyboard-wedge scanners type the code and press Enter.
+  3. **Manual entry** — paste or type the ticket code.
+
+  Outcomes are graded, not binary: `Valid`, `Duplicate` (already scanned, with gate and time),
+  `Invalid` (bad signature / unknown), `Cancelled`, `WrongEvent`.
+
 ### Administration
 
 * User directory with role changes (Customer/Organizer/Admin), suspension and session revocation.
@@ -222,6 +246,9 @@ ownership checks (an organizer can only touch their own events).
 * Uploaded banners limited to JPG/PNG/WEBP ≤ 5 MB.
 * Ticket payloads are HMAC-SHA256 signed; forged codes are rejected before a DB lookup.
 * CORS restricted to localhost/127.0.0.1 origins.
+* Bookings are **immutable by design**: there is no delete-booking endpoint, and a database
+  trigger (`TR_EventBooking_BlockDelete`) rejects `DELETE FROM EventBooking` even from a stray
+  script. Bookings are cancelled → refunded → archived so the money trail always survives.
 
 ---
 
@@ -240,8 +267,10 @@ ownership checks (an organizer can only touch their own events).
 | `GET/POST /api/organizer/events…` | Organizer event CRUD, publish/postpone/cancel |
 | `GET /api/organizer/bookings`, `POST …/approve|reject` | Booking management |
 | `GET /api/organizer/cancellations`, `/refunds`, `POST …/process` | Refund workflow |
+| `GET /api/organizer/refund-methods` | Payout channels available for a refund |
+| `GET /api/organizer/payments/gateway-status` | Active gateway + sandbox connectivity |
 | `POST /api/organizer/events/{id}/announcements` | Customer communication |
-| `POST /api/organizer/checkin/scan` | QR check-in |
+| `POST /api/organizer/checkin/scan` | QR check-in (camera, USB scanner or typed code) |
 | `GET /api/organizer/dashboard`, `/events/{id}/analytics`, `…/export/*.csv` | Reporting |
 | `GET/PUT /api/admin/users…`, `/admin/stats`, `/admin/audit` | Administration |
 
@@ -281,11 +310,41 @@ docker-compose.yml      Local SQL Server 2019
 
 ---
 
+## 7a. Payment & refund gateway
+
+Two gateways share one `IPaymentGateway` contract, selected by `Payments:Gateway`:
+
+| Value | Behaviour |
+| --- | --- |
+| `mock` *(default)* | Offline simulation. No network, no credentials. Produces realistic references (`BKS-RFD-…`, `NGD-RFD-…`, `CSH-RFD-…`). Works on any machine, offline. |
+| `bkash-sandbox` | **Real** bKash Tokenized Checkout v1.2.0-beta sandbox: grant token → `payment/refund`. Requires the original bKash `paymentID` + `trxID`. |
+
+The default is `mock` so the project runs for anyone who clones it. To demo against the real
+sandbox:
+
+```bash
+export Payments__Gateway=bkash-sandbox
+export Payments__Bkash__Username=sandboxTokenizedUser02
+export Payments__Bkash__Password='sandboxTokenizedUser02@12345'
+export Payments__Bkash__AppKey=4f6o0cjiki2rfm34kfdadl1eqq
+export Payments__Bkash__AppSecret=2is7hdktrekvrbljjh44ll3d9l1dtjo4pasmjvs5vl5qr3fug4b
+dotnet run
+```
+
+`GET /api/organizer/payments/gateway-status` reports which gateway is active and whether the
+sandbox token grant succeeded — useful evidence during a demo.
+
+**Honesty rule:** bKash can only refund a transaction bKash actually processed. If a booking was
+not paid through the gateway, the live refund fails with a clear message ("this booking was not
+paid through the bKash gateway…"), the refund is marked `Failed`, and the organizer can switch to
+the original channel and retry. No fake success is ever reported.
+
 ## 8. Configuration notes / limitations
 
 * Time is stored in the server's local timezone (`Asia/Dhaka` in the compose file) so organizer
   input, `GETDATE()` and the API process agree. For multi-timezone production use UTC end-to-end.
-* Payments, SMS and email are simulated by default. Set `Notifications:Smtp:*` for real email.
+* Payments, SMS and email are simulated by default. Set `Payments:Gateway=bkash-sandbox` plus
+  `Payments:Bkash:*` for a real sandbox refund call, and `Notifications:Smtp:*` for real email.
 * Ticket signing key: `Tickets:SigningKey` (change in production).
 * The seeded customers and demo data are development-only; change the SA password and demo
   credentials before deploying.
